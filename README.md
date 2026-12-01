@@ -91,7 +91,7 @@ await social.posts.create({
 const fromLink = await social.media.create({ url: 'https://example.com/launch.mp4' })
 ```
 
-`media.upload` takes a file path, a `Buffer`/`Uint8Array`, or a `Blob`/`File`.
+`media.upload` takes a file path, a `Buffer`/`Uint8Array`, or a `Blob`/`File`. Videos go up in parts of up to 16 MB; each part gets 10 minutes (or your client's `timeout`, if longer), so a slow connection still gets there. Pass `timeout` to `media.upload` to set your own. A file with no video extension goes up as a video when you pass `contentType: 'video/mp4'`.
 
 ### A different version for each network
 

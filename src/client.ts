@@ -27,6 +27,8 @@ import { VERSION } from './version.js'
 export const DEFAULT_BASE_URL = 'https://getsocialmcp.com/api/v1'
 const KEYS_URL = 'https://getsocialmcp.com/app/settings?section=developers'
 const IMAGE_LIMIT = 5 * 1024 * 1024
+/** Default timeout for each video part (up to 16 MB) and for completing the upload: slow uplinks need minutes. */
+const PART_TIMEOUT = 10 * 60_000
 
 export interface ClientOptions {
   /** Defaults to the SOCIALMCP_API_KEY environment variable. */
@@ -57,7 +59,10 @@ export interface UploadOptions extends RequestOptions {
   alt?: string
   /** Defaults to the file's name. */
   filename?: string
-  /** Defaults from the file name (jpg, png, webp, gif, mp4, mov). */
+  /**
+   * Defaults from the file name (jpg, png, webp, gif, mp4, m4v, mov), else from a Blob's type. Pass a `video/…`
+   * type to send a file with no or another extension as a video.
+   */
   contentType?: string
 }
 
@@ -430,7 +435,13 @@ async function openSource(file: Uploadable, opts: UploadOptions): Promise<Source
   if (typeof file === 'string') {
     const fs = await import('node:fs/promises')
     const handle = await fs.open(file, 'r')
-    const { size } = await handle.stat()
+    let size: number
+    try {
+      ;({ size } = await handle.stat())
+    } catch (e) {
+      await handle.close()
+      throw e
+    }
     const name = opts.filename ?? file.split(/[\\/]/).pop() ?? 'file'
     return {
       size,
@@ -485,12 +496,15 @@ class MediaResource extends Resource {
         return await this.client.request<Media>({ method: 'POST', path: '/media', form }, opts)
       }
       const up = await this.client.uploads.create({ size: src.size, alt: opts.alt }, opts)
+      // Sending a part takes as long as the connection needs: unless you set a timeout for this upload,
+      // each part (and complete, which puts the video together) gets 10 minutes, or the client's timeout if longer.
+      const partOpts = { ...opts, timeout: opts.timeout ?? Math.max(this.client.timeout, PART_TIMEOUT) }
       for (let n = 1; n <= up.parts; n++) {
         const start = (n - 1) * up.partSize
         const chunk = await src.read(start, Math.min(start + up.partSize, src.size))
-        await this.client.request({ method: 'PUT', path: '', url: `${up.uploadUrl}/parts/${n}`, raw: chunk as BodyInit }, opts)
+        await this.client.request({ method: 'PUT', path: '', url: `${up.uploadUrl}/parts/${n}`, raw: chunk as BodyInit }, partOpts)
       }
-      return await this.client.request<Media>({ method: 'POST', path: '', url: `${up.uploadUrl}/complete` }, opts)
+      return await this.client.request<Media>({ method: 'POST', path: '', url: `${up.uploadUrl}/complete` }, partOpts)
     } finally {
       await src.close()
     }

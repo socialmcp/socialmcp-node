@@ -338,6 +338,30 @@ describe('media.upload', () => {
     expect(parts.map((p) => [...p.body])).toEqual([[...bytes.subarray(0, 8)], [...bytes.subarray(8, 16)], [...bytes.subarray(16, 24)]])
   })
 
+  it('gives a slow upload part longer than the client timeout, unless the upload sets its own', async () => {
+    api.on('POST', '/api/v1/uploads', (s, res) =>
+      send(res, 201, { id: 'upl_4', mediaId: 'med_4', size: s.json.size, partSize: 8, parts: 1, uploadUrl: `${api.origin}/u/upl_4`, expiresAt: 'z' }),
+    )
+    api.on('PUT', '/u/upl_4/parts/1', (_, res) => void setTimeout(() => send(res, 200, {}), 400)) // a slow uplink
+    api.on('POST', '/u/upl_4/complete', { body: { id: 'med_4', mime: 'video/mp4', size: 8, alt: null } })
+    const quick = new SocialMCP({ apiKey: 'smcp_test', baseUrl: api.url, timeout: 150, maxRetries: 0 })
+    const bytes = new Uint8Array(8)
+    expect((await quick.media.upload(bytes, { filename: 'clip.mp4' })).id).toBe('med_4')
+
+    const err = await quick.media.upload(bytes, { filename: 'clip.mp4', timeout: 150 }).catch((e) => e)
+    expect(err).toBeInstanceOf(APITimeoutError)
+  })
+
+  it('sends a file with no extension as a video when contentType says so', async () => {
+    api.on('POST', '/api/v1/uploads', (s, res) =>
+      send(res, 201, { id: 'upl_5', mediaId: 'med_5', size: s.json.size, partSize: 8, parts: 1, uploadUrl: `${api.origin}/u/upl_5`, expiresAt: 'z' }),
+    )
+    api.on('PUT', '/u/upl_5/parts/1', { body: {} })
+    api.on('POST', '/u/upl_5/complete', { body: { id: 'med_5', mime: 'video/mp4', size: 4, alt: null } })
+    await social.media.upload(new Uint8Array(4), { filename: 'recording', contentType: 'video/mp4' })
+    expect(api.seen.map((s) => `${s.method} ${s.path}`)).toEqual(['POST /api/v1/uploads', 'PUT /u/upl_5/parts/1', 'POST /u/upl_5/complete'])
+  })
+
   it('sends an image over 5 MB through the upload link', async () => {
     api.on('POST', '/api/v1/uploads', (s, res) =>
       send(res, 201, { id: 'upl_2', mediaId: 'med_big', size: s.json.size, partSize: 8 * 1024 * 1024, parts: 1, uploadUrl: `${api.origin}/u/upl_2`, expiresAt: 'z' }),
