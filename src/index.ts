@@ -1,0 +1,5 @@
+export { SocialMCP, SocialMCP as default, DEFAULT_BASE_URL } from './client.js'
+export type { ClientOptions, RequestOptions, Uploadable, UploadOptions } from './client.js'
+export * from './errors.js'
+export type * from './types.js'
+export { VERSION } from './version.js'

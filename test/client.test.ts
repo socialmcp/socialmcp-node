@@ -1,0 +1,272 @@
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import {
+  APIConnectionError,
+  APITimeoutError,
+  AuthenticationError,
+  InternalServerError,
+  NotFoundError,
+  RateLimitError,
+  SocialMCP,
+  SocialMCPError,
+  UnprocessableEntityError,
+  VERSION,
+} from '../src/index.js'
+import { fakeApi, post, send } from './fake-server.js'
+
+let api: Awaited<ReturnType<typeof fakeApi>>
+let social: SocialMCP
+
+beforeEach(async () => {
+  api = await fakeApi()
+  social = new SocialMCP({ apiKey: 'smcp_test', baseUrl: api.url, maxRetries: 2 })
+})
+afterEach(() => api.close())
+
+describe('client', () => {
+  it('sends the API key and client headers', async () => {
+    api.on('GET', '/api/v1/me', { body: { user: { id: 'u1' } } })
+    const me = await social.me()
+    expect(me.user.id).toBe('u1')
+    const h = api.seen[0].headers
+    expect(h.authorization).toBe('Bearer smcp_test')
+    expect(h['user-agent']).toBe(`socialmcp-node/${VERSION}`)
+    expect(h['x-socialmcp-client']).toBe(`node/${VERSION}`)
+  })
+
+  it('reads the key and base URL from the environment', async () => {
+    process.env.SOCIALMCP_API_KEY = 'smcp_env'
+    process.env.SOCIALMCP_BASE_URL = api.url
+    try {
+      api.on('GET', '/api/v1/settings', { body: { timezone: 'UTC' } })
+      await new SocialMCP().settings.get()
+      expect(api.seen[0].headers.authorization).toBe('Bearer smcp_env')
+    } finally {
+      delete process.env.SOCIALMCP_API_KEY
+      delete process.env.SOCIALMCP_BASE_URL
+    }
+  })
+
+  it('explains a missing API key', () => {
+    delete process.env.SOCIALMCP_API_KEY
+    expect(() => new SocialMCP()).toThrow(SocialMCPError)
+    expect(() => new SocialMCP()).toThrow(/SOCIALMCP_API_KEY.*section=developers/)
+  })
+})
+
+describe('resources', () => {
+  it('calls every endpoint with the right method, path, query and body', async () => {
+    api.on('GET', '/api/v1/networks', { body: { networks: [{ id: 'x' }] } })
+    api.on('PATCH', '/api/v1/settings', { body: { timezone: 'Europe/Paris' } })
+    api.on('GET', '/api/v1/accounts', { body: { accounts: [{ id: 'acc_1' }] } })
+    api.on('PATCH', '/api/v1/accounts/acc_1', { body: { id: 'acc_1' } })
+    api.on('POST', '/api/v1/accounts/connect', { body: { url: 'https://c', expiresAt: 'z' } })
+    api.on('PUT', '/api/v1/posting-times', { body: { accounts: [], moved: 1, kept: 0 } })
+    api.on('GET', '/api/v1/posting-times/open', { body: { open: [{ at: 'a', accountIds: [] }] } })
+    api.on('GET', '/api/v1/posting-times/next', { body: { next: [{ at: 'b', accountIds: ['acc_1'] }] } })
+    api.on('POST', '/api/v1/login-links', { body: { url: 'https://l', expiresAt: 'z' } })
+    api.on('GET', '/api/v1/posts/pst_1', { body: post() })
+    api.on('PATCH', '/api/v1/posts/pst_1', { body: post() })
+    api.on('DELETE', '/api/v1/posts/pst_1', { body: { deleted: true, deletedFrom: [], stillLive: [] } })
+    api.on('POST', '/api/v1/posts/pst_1/cancel', { body: post({ status: 'canceled' }) })
+    api.on('POST', '/api/v1/posts/pst_1/retry', { body: post() })
+    api.on('POST', '/api/v1/media', { status: 201, body: { id: 'med_1' } })
+
+    expect(await social.networks.list()).toEqual([{ id: 'x' }])
+    await social.settings.update({ timezone: 'Europe/Paris' })
+    expect(await social.accounts.list()).toEqual([{ id: 'acc_1' }])
+    await social.accounts.update('acc_1', { xLongPosts: 'on' })
+    await social.accounts.connect('linkedin')
+    expect(await social.postingTimes.set({ times: [{ time: '09:00', days: ['mon'] }] })).toMatchObject({ moved: 1 })
+    expect(await social.postingTimes.open({ from: new Date('2030-01-01T00:00:00Z'), to: '2030-01-08T00:00:00Z' })).toHaveLength(1)
+    expect(await social.postingTimes.next({ accounts: ['acc_1', 'acc_2'], units: 3 })).toEqual([{ at: 'b', accountIds: ['acc_1'] }])
+    await social.loginLinks.create({ path: '/app/settings' })
+    await social.posts.get('pst_1')
+    await social.posts.update('pst_1', { text: 'new', scheduledAt: new Date('2030-02-01T10:00:00Z') })
+    await social.posts.delete('pst_1', { fromNetworks: true })
+    expect((await social.posts.cancel('pst_1')).status).toBe('canceled')
+    await social.posts.retry('pst_1')
+    await social.media.create({ url: 'https://example.com/a.png', alt: 'A cat' })
+
+    const calls = api.seen.map((s) => `${s.method} ${s.path}${s.query.size ? `?${s.query}` : ''}`)
+    expect(calls).toEqual([
+      'GET /api/v1/networks',
+      'PATCH /api/v1/settings',
+      'GET /api/v1/accounts',
+      'PATCH /api/v1/accounts/acc_1',
+      'POST /api/v1/accounts/connect',
+      'PUT /api/v1/posting-times',
+      'GET /api/v1/posting-times/open?from=2030-01-01T00%3A00%3A00.000Z&to=2030-01-08T00%3A00%3A00Z',
+      'GET /api/v1/posting-times/next?accounts=acc_1%2Cacc_2&units=3',
+      'POST /api/v1/login-links',
+      'GET /api/v1/posts/pst_1',
+      'PATCH /api/v1/posts/pst_1',
+      'DELETE /api/v1/posts/pst_1?fromNetworks=true',
+      'POST /api/v1/posts/pst_1/cancel',
+      'POST /api/v1/posts/pst_1/retry',
+      'POST /api/v1/media',
+    ])
+    const bodies = api.seen.map((s) => s.json)
+    expect(bodies[1]).toEqual({ timezone: 'Europe/Paris' })
+    expect(bodies[3]).toEqual({ xLongPosts: 'on' })
+    expect(bodies[4]).toEqual({ network: 'linkedin' })
+    expect(bodies[5]).toEqual({ times: [{ time: '09:00', days: ['mon'] }] })
+    expect(bodies[8]).toEqual({ path: '/app/settings' })
+    expect(bodies[10]).toEqual({ text: 'new', scheduledAt: '2030-02-01T10:00:00.000Z' })
+    expect(bodies[14]).toEqual({ url: 'https://example.com/a.png', alt: 'A cat' })
+  })
+
+  it('creates a post with a generated idempotency key and ISO dates', async () => {
+    api.on('POST', '/api/v1/posts', { status: 201, body: post() })
+    await social.posts.create({ text: 'Shipped', networks: ['x'], scheduledAt: new Date('2030-01-01T09:00:00Z') })
+    const body = api.seen[0].json
+    expect(body).toMatchObject({ text: 'Shipped', networks: ['x'], scheduledAt: '2030-01-01T09:00:00.000Z' })
+    expect(body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/)
+  })
+
+  it('keeps a given idempotency key and passes postingTime next', async () => {
+    api.on('POST', '/api/v1/posts', { status: 201, body: post() })
+    await social.posts.create({ text: 'Hi', postingTime: 'next', idempotencyKey: 'mine' })
+    expect(api.seen[0].json).toEqual({ text: 'Hi', postingTime: 'next', idempotencyKey: 'mine' })
+  })
+
+  it('lists one page with filters, and listAll follows nextCursor', async () => {
+    api.on('GET', '/api/v1/posts', (s, res) => {
+      const cursor = s.query.get('cursor')
+      if (!cursor) return send(res, 200, { posts: [post({ id: 'a' }), post({ id: 'b' })], nextCursor: 'c2' })
+      if (cursor === 'c2') return send(res, 200, { posts: [post({ id: 'c' })], nextCursor: null })
+    })
+    const ids: string[] = []
+    for await (const p of social.posts.listAll({ status: ['failed', 'missed'], limit: 2 })) ids.push(p.id)
+    expect(ids).toEqual(['a', 'b', 'c'])
+    expect(api.seen.map((s) => s.query.toString())).toEqual(['status=failed%2Cmissed&limit=2', 'status=failed%2Cmissed&limit=2&cursor=c2'])
+  })
+})
+
+describe('errors', () => {
+  it('turns error bodies into typed errors with code, message and details', async () => {
+    api.on('POST', '/api/v1/posts', {
+      status: 422,
+      body: { error: { code: 'too_long', message: 'Too long for X (312/280).', details: { network: 'x', length: 312 } } },
+    })
+    const err = await social.posts.create({ text: 'x'.repeat(312) }).catch((e) => e)
+    expect(err).toBeInstanceOf(UnprocessableEntityError)
+    expect(err).toMatchObject({ status: 422, code: 'too_long', message: 'Too long for X (312/280).', details: { network: 'x', length: 312 } })
+    expect(api.seen).toHaveLength(1)
+  })
+
+  it('maps statuses to classes, and copes with a body that is not JSON', async () => {
+    api.on('GET', '/api/v1/me', { status: 401, body: { error: { code: 'invalid_api_key', message: 'Bad key' } } })
+    api.on('GET', '/api/v1/posts/nope', (_, res) => {
+      res.writeHead(404, { 'content-type': 'text/plain' })
+      res.end('Not here')
+    })
+    await expect(social.me()).rejects.toBeInstanceOf(AuthenticationError)
+    const err = await social.posts.get('nope').catch((e) => e)
+    expect(err).toBeInstanceOf(NotFoundError)
+    expect(err).toMatchObject({ code: 'unknown', message: 'Not here' })
+  })
+})
+
+describe('retries', () => {
+  it('retries 503 and honours Retry-After, sending the same idempotency key', async () => {
+    api.on('POST', '/api/v1/posts', { status: 503, body: { error: { code: 'busy', message: 'Busy' } }, headers: { 'retry-after': '0' } }, 1)
+    api.on('POST', '/api/v1/posts', { status: 201, body: post() })
+    const started = Date.now()
+    await social.posts.create({ text: 'Hi' })
+    expect(Date.now() - started).toBeLessThan(400)
+    expect(api.seen).toHaveLength(2)
+    expect(api.seen[0].json.idempotencyKey).toBe(api.seen[1].json.idempotencyKey)
+  })
+
+  it('gives up after maxRetries with the last error', async () => {
+    api.on('GET', '/api/v1/me', { status: 500, body: { error: { code: 'internal', message: 'Oops' } }, headers: { 'retry-after': '0' } })
+    await expect(social.me()).rejects.toBeInstanceOf(InternalServerError)
+    expect(api.seen).toHaveLength(3)
+  })
+
+  it('never retries 429 (daily limit) or 422', async () => {
+    api.on('POST', '/api/v1/posts', { status: 429, body: { error: { code: 'daily_limit', message: 'Limit' } } })
+    await expect(social.posts.create({ text: 'Hi' })).rejects.toBeInstanceOf(RateLimitError)
+    expect(api.seen).toHaveLength(1)
+  })
+
+  it('retries a dropped connection, then reports it', async () => {
+    api.on('GET', '/api/v1/me', (_, res) => {
+      res.socket!.destroy()
+    })
+    const err = await social.me({ maxRetries: 1 }).catch((e) => e)
+    expect(err).toBeInstanceOf(APIConnectionError)
+    expect(api.seen).toHaveLength(2)
+  })
+
+  it('times out', async () => {
+    api.on('GET', '/api/v1/me', () => {}) // never answers
+    const err = await social.me({ timeout: 100, maxRetries: 0 }).catch((e) => e)
+    expect(err).toBeInstanceOf(APITimeoutError)
+  })
+})
+
+describe('media.upload', () => {
+  it('sends an image as multipart with alt text', async () => {
+    api.on('POST', '/api/v1/media', { status: 201, body: { id: 'med_img', mime: 'image/png', size: 4, alt: 'Logo' } })
+    const dir = await mkdtemp(join(tmpdir(), 'smcp-'))
+    const file = join(dir, 'logo.png')
+    await writeFile(file, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    const media = await social.media.upload(file, { alt: 'Logo' })
+    expect(media.id).toBe('med_img')
+    const s = api.seen[0]
+    expect(s.headers['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+    const text = s.body.toString('latin1')
+    expect(text).toContain('name="file"; filename="logo.png"')
+    expect(text).toContain('Content-Type: image/png')
+    expect(text).toContain('name="alt"')
+    expect(text).toContain('Logo')
+  })
+
+  it('sends a video in parts to the upload link without the API key, then completes', async () => {
+    const size = 25
+    api.on('POST', '/api/v1/uploads', (_, res) =>
+      send(res, 201, { id: 'upl_1', mediaId: 'med_vid', size, partSize: 10, parts: 3, uploadUrl: `${api.origin}/u/upl_1`, expiresAt: 'z' }),
+    )
+    let failedOnce = false
+    api.on('PUT', /^\/u\/upl_1\/parts\/\d$/, (s, res) => {
+      if (s.path.endsWith('/2') && !failedOnce) {
+        failedOnce = true
+        return send(res, 503, { error: { code: 'busy', message: 'Busy' } }, { 'retry-after': '0' })
+      }
+      send(res, 200, { ok: true })
+    })
+    api.on('POST', '/u/upl_1/complete', { body: { id: 'med_vid', mime: 'video/mp4', size, alt: 'Demo' } })
+
+    const bytes = new Uint8Array(size).map((_, i) => i)
+    const media = await social.media.upload(bytes, { filename: 'demo.mp4', alt: 'Demo' })
+    expect(media.id).toBe('med_vid')
+
+    expect(api.seen[0].json).toEqual({ size, alt: 'Demo' })
+    const parts = api.seen.filter((s) => s.method === 'PUT')
+    expect(parts.map((p) => p.path)).toEqual(['/u/upl_1/parts/1', '/u/upl_1/parts/2', '/u/upl_1/parts/2', '/u/upl_1/parts/3'])
+    for (const p of parts) {
+      expect(p.headers.authorization).toBeUndefined()
+      expect(p.headers['content-type']).toBe('application/octet-stream')
+    }
+    expect([...parts[0].body]).toEqual([...bytes.subarray(0, 10)])
+    expect([...parts[3].body]).toEqual([...bytes.subarray(20, 25)])
+    const complete = api.seen.at(-1)!
+    expect(complete.path).toBe('/u/upl_1/complete')
+    expect(complete.headers.authorization).toBeUndefined()
+  })
+
+  it('sends an image over 5 MB through the upload link', async () => {
+    api.on('POST', '/api/v1/uploads', (s, res) =>
+      send(res, 201, { id: 'upl_2', mediaId: 'med_big', size: s.json.size, partSize: 8 * 1024 * 1024, parts: 1, uploadUrl: `${api.origin}/u/upl_2`, expiresAt: 'z' }),
+    )
+    api.on('PUT', '/u/upl_2/parts/1', { body: {} })
+    api.on('POST', '/u/upl_2/complete', { body: { id: 'med_big', mime: 'image/png', size: 1, alt: null } })
+    const big = new Blob([new Uint8Array(5 * 1024 * 1024 + 1)], { type: 'image/png' })
+    expect((await social.media.upload(big)).id).toBe('med_big')
+    expect(api.seen.filter((s) => s.method === 'PUT')[0].body.length).toBe(5 * 1024 * 1024 + 1)
+  })
+})

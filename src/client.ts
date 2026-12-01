@@ -1,0 +1,466 @@
+import { APIConnectionError, APIError, APITimeoutError, SocialMCPError } from './errors.js'
+import type {
+  Account,
+  AccountUpdate,
+  CreatedPost,
+  DateInput,
+  DeletedPost,
+  Link,
+  Me,
+  Media,
+  Network,
+  NetworkInfo,
+  OpenPostingTime,
+  Post,
+  PostCreateParams,
+  PostListParams,
+  PostPage,
+  PostUpdateParams,
+  SetPostingTimesParams,
+  SetPostingTimesResult,
+  Settings,
+  SettingsUpdate,
+  Upload,
+} from './types.js'
+import { VERSION } from './version.js'
+
+export const DEFAULT_BASE_URL = 'https://getsocialmcp.com/api/v1'
+const KEYS_URL = 'https://getsocialmcp.com/app/settings?section=developers'
+const IMAGE_LIMIT = 5 * 1024 * 1024
+
+export interface ClientOptions {
+  /** Defaults to the SOCIALMCP_API_KEY environment variable. */
+  apiKey?: string
+  /** Defaults to SOCIALMCP_BASE_URL, then https://getsocialmcp.com/api/v1. */
+  baseUrl?: string
+  /** Milliseconds before a request is abandoned. Default 60 000. */
+  timeout?: number
+  /** Retries after a network error, timeout or 5xx. Default 2. */
+  maxRetries?: number
+  /** A custom fetch (e.g. for a proxy or tests). Defaults to the global fetch. */
+  fetch?: typeof fetch
+  /** Extra headers sent with every request. */
+  defaultHeaders?: Record<string, string>
+}
+
+export interface RequestOptions {
+  timeout?: number
+  maxRetries?: number
+  signal?: AbortSignal
+}
+
+/** Something media.upload can send: a file path (Node, Bun, Deno), bytes, or a Blob/File. */
+export type Uploadable = string | Uint8Array | ArrayBuffer | Blob
+
+export interface UploadOptions extends RequestOptions {
+  /** What the image or video shows, for people who can't see it. */
+  alt?: string
+  /** Defaults to the file's name. */
+  filename?: string
+  /** Defaults from the file name (jpg, png, webp, gif, mp4, mov). */
+  contentType?: string
+}
+
+interface Req {
+  method: string
+  path: string
+  query?: Record<string, string | number | undefined>
+  body?: unknown
+  form?: FormData
+  /** Full URL with no API key (upload links). */
+  url?: string
+  raw?: BodyInit
+}
+
+const env = (name: string): string | undefined =>
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name] || undefined
+
+const iso = (d: DateInput | undefined): string | undefined => (d instanceof Date ? d.toISOString() : d)
+
+/**
+ * The SocialMCP API client.
+ *
+ * ```ts
+ * const social = new SocialMCP() // reads SOCIALMCP_API_KEY
+ * await social.posts.create({ text: 'Shipped dark mode today 🌙', networks: ['x', 'linkedin'] })
+ * ```
+ */
+export class SocialMCP {
+  readonly baseUrl: string
+  readonly timeout: number
+  readonly maxRetries: number
+  readonly #apiKey: string
+  readonly #fetch: typeof fetch
+  readonly #headers: Record<string, string>
+
+  readonly networks = new Networks(this)
+  readonly settings = new SettingsResource(this)
+  readonly accounts = new Accounts(this)
+  readonly postingTimes = new PostingTimes(this)
+  readonly loginLinks = new LoginLinks(this)
+  readonly posts = new Posts(this)
+  readonly media = new MediaResource(this)
+  readonly uploads = new Uploads(this)
+
+  constructor(options: ClientOptions = {}) {
+    const apiKey = options.apiKey ?? env('SOCIALMCP_API_KEY')
+    if (!apiKey)
+      throw new SocialMCPError(
+        `No API key. Pass { apiKey } or set the SOCIALMCP_API_KEY environment variable. Create a key at ${KEYS_URL}`,
+      )
+    this.#apiKey = apiKey
+    this.baseUrl = (options.baseUrl ?? env('SOCIALMCP_BASE_URL') ?? DEFAULT_BASE_URL).replace(/\/+$/, '')
+    this.timeout = options.timeout ?? 60_000
+    this.maxRetries = options.maxRetries ?? 2
+    const f = options.fetch ?? globalThis.fetch
+    if (!f) throw new SocialMCPError('No fetch available. Use Node 18 or newer, or pass { fetch }.')
+    this.#fetch = f.bind(globalThis)
+    this.#headers = { ...options.defaultHeaders }
+  }
+
+  /** Who you are, your settings, connected accounts, and your plan with what you've used. */
+  me(options?: RequestOptions): Promise<Me> {
+    return this.request({ method: 'GET', path: '/me' }, options)
+  }
+
+  /** @internal */
+  async request<T>(req: Req, options: RequestOptions = {}): Promise<T> {
+    const maxRetries = options.maxRetries ?? this.maxRetries
+    const timeout = options.timeout ?? this.timeout
+    let url = req.url ?? this.baseUrl + req.path
+    if (req.query) {
+      const q = new URLSearchParams()
+      for (const [k, v] of Object.entries(req.query)) if (v !== undefined) q.set(k, String(v))
+      const s = q.toString()
+      if (s) url += `?${s}`
+    }
+    // Upload links take no key and no extra headers (the link is the permission).
+    const headers: Record<string, string> = req.url
+      ? { Accept: 'application/json' }
+      : {
+          Accept: 'application/json',
+          'User-Agent': `socialmcp-node/${VERSION}`,
+          'X-SocialMCP-Client': `node/${VERSION}`,
+          ...this.#headers,
+          Authorization: `Bearer ${this.#apiKey}`,
+        }
+    let body: BodyInit | undefined = req.raw ?? req.form
+    if (req.body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+      body = JSON.stringify(req.body)
+    }
+    if (req.raw) headers['Content-Type'] = 'application/octet-stream'
+
+    for (let attempt = 0; ; attempt++) {
+      const timer = new AbortController()
+      const id = setTimeout(() => timer.abort(), timeout)
+      const signal = options.signal ? anySignal([options.signal, timer.signal]) : timer.signal
+      let res: Response
+      try {
+        res = await this.#fetch(url, { method: req.method, headers, body, signal })
+      } catch (err) {
+        clearTimeout(id)
+        if (options.signal?.aborted) throw err
+        const e = timer.signal.aborted
+          ? new APITimeoutError(`Request timed out after ${timeout} ms.`, err)
+          : new APIConnectionError(`Could not reach SocialMCP: ${(err as Error)?.message ?? err}`, err)
+        if (attempt < maxRetries) {
+          await sleep(backoff(attempt))
+          continue
+        }
+        throw e
+      }
+      clearTimeout(id)
+      if (res.ok) {
+        const text = await res.text()
+        return (text ? JSON.parse(text) : undefined) as T
+      }
+      const text = await res.text().catch(() => '')
+      if (attempt < maxRetries && RETRY_STATUSES.has(res.status)) {
+        await sleep(retryAfter(res.headers) ?? backoff(attempt))
+        continue
+      }
+      throw APIError.from(res.status, text, res.headers)
+    }
+  }
+}
+
+const RETRY_STATUSES = new Set([408, 500, 502, 503, 504])
+
+function backoff(attempt: number): number {
+  const base = Math.min(500 * 2 ** attempt, 8000)
+  return base * (0.75 + Math.random() * 0.25)
+}
+
+function retryAfter(h: Headers): number | undefined {
+  const v = h.get('retry-after')
+  if (!v) return undefined
+  const s = Number(v)
+  const ms = Number.isFinite(s) ? s * 1000 : Date.parse(v) - Date.now()
+  return Number.isFinite(ms) ? Math.min(Math.max(ms, 0), 60_000) : undefined
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+function anySignal(signals: AbortSignal[]): AbortSignal {
+  const c = new AbortController()
+  for (const s of signals) {
+    if (s.aborted) return AbortSignal.abort(s.reason)
+    s.addEventListener('abort', () => c.abort(s.reason), { once: true })
+  }
+  return c.signal
+}
+
+class Resource {
+  constructor(protected readonly client: SocialMCP) {}
+}
+
+class Networks extends Resource {
+  /** Networks you can post to, with their character and image limits. */
+  async list(options?: RequestOptions): Promise<NetworkInfo[]> {
+    const r = await this.client.request<{ networks: NetworkInfo[] }>({ method: 'GET', path: '/networks' }, options)
+    return r.networks
+  }
+}
+
+class SettingsResource extends Resource {
+  /** Your posting settings. */
+  get(options?: RequestOptions): Promise<Settings> {
+    return this.client.request({ method: 'GET', path: '/settings' }, options)
+  }
+
+  /** Change posting settings. Only the fields you pass change. */
+  update(patch: SettingsUpdate, options?: RequestOptions): Promise<Settings> {
+    return this.client.request({ method: 'PATCH', path: '/settings', body: patch }, options)
+  }
+}
+
+class Accounts extends Resource {
+  /** Your connected social accounts. */
+  async list(options?: RequestOptions): Promise<Account[]> {
+    const r = await this.client.request<{ accounts: Account[] }>({ method: 'GET', path: '/accounts' }, options)
+    return r.accounts
+  }
+
+  /** Change an account's settings. */
+  update(id: string, patch: AccountUpdate, options?: RequestOptions): Promise<Account> {
+    return this.client.request({ method: 'PATCH', path: `/accounts/${encodeURIComponent(id)}`, body: patch }, options)
+  }
+
+  /** A single-use link (10 minutes) that opens the dashboard to connect an account on this network. */
+  connect(network: Network, options?: RequestOptions): Promise<Link> {
+    return this.client.request({ method: 'POST', path: '/accounts/connect', body: { network } }, options)
+  }
+}
+
+class PostingTimes extends Resource {
+  /** Set your posting slots on some accounts (all connected accounts when none are given). An empty list turns them off. */
+  set(params: SetPostingTimesParams, options?: RequestOptions): Promise<SetPostingTimesResult> {
+    return this.client.request({ method: 'PUT', path: '/posting-times', body: params }, options)
+  }
+
+  /** Upcoming posting slots with no post yet, each with the accounts it is open on. Up to about two months at a time. */
+  async open(params: { from: DateInput; to: DateInput }, options?: RequestOptions): Promise<OpenPostingTime[]> {
+    const r = await this.client.request<{ open: OpenPostingTime[] }>(
+      { method: 'GET', path: '/posting-times/open', query: { from: iso(params.from), to: iso(params.to) } },
+      options,
+    )
+    return r.open
+  }
+
+  /** The next open slot of each account, as posts.create({ postingTime: 'next' }) would use them. Nothing is saved. */
+  async next(params: { accounts: string[]; units?: number }, options?: RequestOptions): Promise<OpenPostingTime[]> {
+    const r = await this.client.request<{ next: OpenPostingTime[] }>(
+      { method: 'GET', path: '/posting-times/next', query: { accounts: params.accounts.join(','), units: params.units } },
+      options,
+    )
+    return r.next
+  }
+}
+
+class LoginLinks extends Resource {
+  /** A single-use link (10 minutes) that opens the dashboard already signed in. path: /app, /app?post={id} or /app/settings. */
+  create(params: { path?: string } = {}, options?: RequestOptions): Promise<Link> {
+    return this.client.request({ method: 'POST', path: '/login-links', body: params }, options)
+  }
+}
+
+class Posts extends Resource {
+  /**
+   * Post now, schedule, or put the post in your next posting slot. Length and limits are checked for every
+   * network before it's accepted. Safe to retry: an idempotency key is generated when you don't pass one.
+   */
+  create(params: PostCreateParams, options?: RequestOptions): Promise<CreatedPost> {
+    const body = {
+      ...params,
+      scheduledAt: iso(params.scheduledAt),
+      postingTime: iso(params.postingTime),
+      idempotencyKey: params.idempotencyKey ?? crypto.randomUUID(),
+    }
+    return this.client.request({ method: 'POST', path: '/posts', body }, options)
+  }
+
+  /** One page of posts. Newest first; with `from` (a calendar range), earliest first. */
+  list(params: PostListParams = {}, options?: RequestOptions): Promise<PostPage> {
+    return this.client.request(
+      {
+        method: 'GET',
+        path: '/posts',
+        query: {
+          from: iso(params.from),
+          to: iso(params.to),
+          status: Array.isArray(params.status) ? params.status.join(',') : params.status,
+          limit: params.limit,
+          cursor: params.cursor,
+        },
+      },
+      options,
+    )
+  }
+
+  /**
+   * Every post matching `params`, fetching pages as you go.
+   *
+   * ```ts
+   * for await (const post of social.posts.listAll({ status: 'failed' })) console.log(post.id)
+   * ```
+   */
+  async *listAll(params: Omit<PostListParams, 'cursor'> = {}, options?: RequestOptions): AsyncGenerator<Post> {
+    let cursor: string | undefined
+    do {
+      const page = await this.list({ ...params, cursor }, options)
+      yield* page.posts
+      cursor = page.nextCursor ?? undefined
+    } while (cursor)
+  }
+
+  /** A post and its result on each network. */
+  get(id: string, options?: RequestOptions): Promise<Post> {
+    return this.client.request({ method: 'GET', path: `/posts/${encodeURIComponent(id)}` }, options)
+  }
+
+  /** Edit or reschedule a post that hasn't gone out. */
+  update(id: string, patch: PostUpdateParams, options?: RequestOptions): Promise<Post> {
+    const body = { ...patch, scheduledAt: iso(patch.scheduledAt), postingTime: iso(patch.postingTime) }
+    return this.client.request({ method: 'PATCH', path: `/posts/${encodeURIComponent(id)}`, body }, options)
+  }
+
+  /** Remove a post from your calendar. With fromNetworks, also delete what already went out. */
+  delete(id: string, params: { fromNetworks?: boolean } = {}, options?: RequestOptions): Promise<DeletedPost> {
+    return this.client.request(
+      {
+        method: 'DELETE',
+        path: `/posts/${encodeURIComponent(id)}`,
+        query: { fromNetworks: params.fromNetworks === undefined ? undefined : String(params.fromNetworks) },
+      },
+      options,
+    )
+  }
+
+  /** Cancel what hasn't gone out yet. */
+  cancel(id: string, options?: RequestOptions): Promise<Post> {
+    return this.client.request({ method: 'POST', path: `/posts/${encodeURIComponent(id)}/cancel` }, options)
+  }
+
+  /** Post failed or missed networks now. */
+  retry(id: string, options?: RequestOptions): Promise<Post> {
+    return this.client.request({ method: 'POST', path: `/posts/${encodeURIComponent(id)}/retry` }, options)
+  }
+}
+
+class Uploads extends Resource {
+  /** Start a video upload. Most people want media.upload(), which does the whole thing. */
+  create(params: { size: number; alt?: string }, options?: RequestOptions): Promise<Upload> {
+    return this.client.request({ method: 'POST', path: '/uploads', body: params }, options)
+  }
+}
+
+const TYPES: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+}
+
+interface Source {
+  size: number
+  name: string
+  type: string
+  read(start: number, end: number): Promise<Uint8Array | Blob>
+  close(): Promise<void>
+}
+
+async function openSource(file: Uploadable, opts: UploadOptions): Promise<Source> {
+  const typeOf = (name: string) => opts.contentType ?? TYPES[name.split('.').pop()?.toLowerCase() ?? ''] ?? ''
+  if (typeof file === 'string') {
+    const fs = await import('node:fs/promises')
+    const handle = await fs.open(file, 'r')
+    const { size } = await handle.stat()
+    const name = opts.filename ?? file.split(/[\\/]/).pop() ?? 'file'
+    return {
+      size,
+      name,
+      type: typeOf(name),
+      async read(start, end) {
+        const buf = new Uint8Array(end - start)
+        let off = 0
+        while (off < buf.length) {
+          const { bytesRead } = await handle.read(buf, off, buf.length - off, start + off)
+          if (!bytesRead) break
+          off += bytesRead
+        }
+        return buf.subarray(0, off)
+      },
+      close: () => handle.close(),
+    }
+  }
+  if (typeof Blob !== 'undefined' && file instanceof Blob) {
+    const name = opts.filename ?? (file as File).name ?? 'file'
+    return { size: file.size, name, type: opts.contentType ?? (file.type || typeOf(name)), read: async (s, e) => file.slice(s, e), close: async () => {} }
+  }
+  const bytes = file instanceof ArrayBuffer ? new Uint8Array(file) : (file as Uint8Array)
+  const name = opts.filename ?? 'file'
+  return { size: bytes.byteLength, name, type: typeOf(name), read: async (s, e) => bytes.subarray(s, e), close: async () => {} }
+}
+
+class MediaResource extends Resource {
+  /** Add an image or video from a public https link (Dropbox and Google Drive share links work too). */
+  create(params: { url: string; alt?: string }, options?: RequestOptions): Promise<Media> {
+    return this.client.request({ method: 'POST', path: '/media', body: params }, options)
+  }
+
+  /**
+   * Upload an image (JPG, PNG, WebP, GIF up to 5 MB) or a video (MP4 or MOV up to 1 GB) and get its media id
+   * for posts.create. Videos are sent in parts straight from disk, so large files never sit in memory.
+   *
+   * ```ts
+   * const video = await social.media.upload('./demo.mp4', { alt: 'A 30-second demo of dark mode' })
+   * await social.posts.create({ parts: [{ text: 'Dark mode is here', mediaIds: [video.id] }] })
+   * ```
+   */
+  async upload(file: Uploadable, opts: UploadOptions = {}): Promise<Media> {
+    const src = await openSource(file, opts)
+    try {
+      if (!src.type.startsWith('video/') && src.size <= IMAGE_LIMIT) {
+        const form = new FormData()
+        const part = await src.read(0, src.size)
+        form.set('file', part instanceof Blob ? part : new Blob([part as Uint8Array<ArrayBuffer>], { type: src.type }), src.name)
+        if (opts.alt !== undefined) form.set('alt', opts.alt)
+        return await this.client.request<Media>({ method: 'POST', path: '/media', form }, opts)
+      }
+      const up = await this.client.uploads.create({ size: src.size, alt: opts.alt }, opts)
+      for (let n = 1; n <= up.parts; n++) {
+        const start = (n - 1) * up.partSize
+        const chunk = await src.read(start, Math.min(start + up.partSize, src.size))
+        await this.client.request({ method: 'PUT', path: '', url: `${up.uploadUrl}/parts/${n}`, raw: chunk as BodyInit }, opts)
+      }
+      return await this.client.request<Media>({ method: 'POST', path: '', url: `${up.uploadUrl}/complete` }, opts)
+    } finally {
+      await src.close()
+    }
+  }
+}
