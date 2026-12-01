@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { NotFoundError, SocialMCP } from '../src/index.js'
 
@@ -13,6 +14,8 @@ describe.skipIf(!key)('live API', () => {
   it('schedules, finds, edits, cancels and deletes a post', async () => {
     const me = await social.me()
     expect(me.user.id).toBeTruthy()
+    expect(me.plan.linkCredits.balance).toBeTypeOf('number')
+    expect(me.billing.subscribed).toBeTypeOf('boolean')
     expect((await social.networks.list()).length).toBeGreaterThan(0)
     const [account] = await social.accounts.list()
     expect(account, 'the test user needs a connected account').toBeTruthy()
@@ -60,5 +63,11 @@ describe.skipIf(!key)('live API: media', () => {
     expect(direct).toMatchObject({ mime: 'image/png', alt: 'A dot' })
     const up = await social.uploads.create({ size: png.length })
     expect(up.parts).toBe(1)
+  })
+
+  it('uploads a real video in parts from disk', async () => {
+    const video = await social.media.upload(fileURLToPath(new URL('./fixtures/clip.mp4', import.meta.url)), { alt: 'A one-second test clip' })
+    expect(video).toMatchObject({ mime: 'video/mp4', alt: 'A one-second test clip' })
+    expect(video.durationSeconds).toBeGreaterThan(0)
   })
 })

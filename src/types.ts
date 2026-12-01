@@ -121,7 +121,7 @@ export interface Post {
   /** Set when this post was split off another one because its accounts' posting slots differ. */
   splitFrom: string | null
   publishedAt: string | null
-  createdVia: 'mcp' | 'api' | 'cli' | 'dashboard'
+  createdVia: 'mcp' | 'api' | 'cli' | 'n8n' | 'make' | 'dashboard'
   createdByAgent: string | null
   needsApproval: boolean
   /** Each network's result. */
@@ -215,13 +215,59 @@ export interface Upload {
   expiresAt: string
 }
 
+/** Limits: null means no limit. A thread is one post, except toward the X allowances, where each tweet counts. */
+export interface PlanLimits {
+  profilesPerNetwork: number
+  postsPerDayPerProfile: Partial<Record<Network, number | null>>
+  postsPerDay: number | null
+  /** Posts a month on each network except X (X has its own limits). */
+  postsPerMonthPerNetwork: number | null
+  /** null on paid plans: unlimited X posts (fair use applies). */
+  xPostsPerMonth: number | null
+  /** X posts with a link included each month; more can be bought (linkCredits). */
+  xLinkPostsPerMonth: number | null
+  /** X posts in total per X account (Free plan). */
+  xPostsEver: number | null
+  images: boolean
+  /** Minutes between two posts on the same account, by network. */
+  minutesBetweenPosts: Partial<Record<Network, number | null>>
+}
+
 export interface Plan {
   plan: { id: string; name: string }
-  limits: Record<string, unknown>
+  limits: PlanLimits
   day: string
   month: string
-  used: Record<string, unknown>
-  [key: string]: unknown
+  used: {
+    today: number
+    xPostsThisMonth: number
+    xLinkPostsThisMonth: number
+    /** Posts this month on each network except X. */
+    postsThisMonthByNetwork: Partial<Record<Network, number>>
+  }
+  /** X link posts bought on top of the plan, used once the month's included ones are used up. */
+  linkCredits: { balance: number; usedThisMonth: number }
+  accounts: {
+    id: string
+    network: Network
+    /** false: connected but not included in the plan, so it can't post. */
+    inPlan: boolean
+    postsToday: number
+    postsTodayLimit: number | null
+    xPostsEver?: number
+  }[]
+}
+
+export interface Billing {
+  /** Whether paid plans can be bought now. */
+  available: boolean
+  /** Paying through Stripe: change plan or cancel in the billing portal. */
+  subscribed: boolean
+  /** Stripe subscription status, e.g. active or past_due. */
+  status: string | null
+  /** Next renewal, or when a cancelled plan ends (ISO 8601). */
+  periodEnd: string | null
+  cancelAtPeriodEnd: boolean
 }
 
 export interface Me {
@@ -232,7 +278,7 @@ export interface Me {
   /** Networks you can connect and post to now. */
   connectableNetworks: Network[]
   plan: Plan
-  billing: Record<string, unknown>
+  billing: Billing
 }
 
 export interface SetPostingTimesParams {
