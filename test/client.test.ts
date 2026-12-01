@@ -53,6 +53,13 @@ describe('client', () => {
     expect(h['x-trace']).toBe('t1')
   })
 
+  it('a tool built on the SDK names itself with clientInfo', async () => {
+    api.on('GET', '/api/v1/me', { body: { user: { id: 'u1' } } })
+    await new SocialMCP({ apiKey: 'smcp_test', baseUrl: api.url, clientInfo: { name: 'cli', version: '9.9.9' } }).me()
+    expect(api.seen[0].headers['x-socialmcp-client']).toBe('cli/9.9.9')
+    expect(api.seen[0].headers['user-agent']).toBe('socialmcp-cli/9.9.9')
+  })
+
   it('never shows the API key when the client or its errors are printed', async () => {
     api.on('GET', '/api/v1/me', { status: 401, body: { error: { code: 'invalid_api_key', message: 'Bad key' } } })
     const c = new SocialMCP({ apiKey: 'smcp_secret_123', baseUrl: api.url, defaultHeaders: { 'X-Trace': 't1' } })

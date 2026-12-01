@@ -41,8 +41,13 @@ export interface ClientOptions {
   maxRetries?: number
   /** A custom fetch (e.g. for a proxy or tests). Defaults to the global fetch. */
   fetch?: typeof fetch
-  /** Extra headers sent with every request. */
+  /** Extra headers sent with every request. They can't replace Authorization, User-Agent or X-SocialMCP-Client. */
   defaultHeaders?: Record<string, string>
+  /**
+   * For SocialMCP's own tools built on this SDK (the CLI): who is calling, sent as `X-SocialMCP-Client: <name>/<version>`
+   * and `User-Agent: socialmcp-<name>/<version>`, so posts are recorded as made there. Defaults to this SDK.
+   */
+  clientInfo?: { name: string; version: string }
 }
 
 export interface RequestOptions {
@@ -104,6 +109,7 @@ export class SocialMCP {
   readonly #apiKey: string
   readonly #fetch: typeof fetch
   readonly #headers: Record<string, string>
+  readonly #client: { name: string; version: string }
 
   readonly networks = new Networks(this)
   readonly settings = new SettingsResource(this)
@@ -128,6 +134,7 @@ export class SocialMCP {
     if (!f) throw new SocialMCPError('No fetch available. Use Node 18 or newer, or pass { fetch }.')
     this.#fetch = f.bind(globalThis)
     // The SDK's own Authorization, User-Agent and X-SocialMCP-Client always win, whatever their case.
+    this.#client = options.clientInfo ?? { name: 'node', version: VERSION }
     this.#headers = Object.fromEntries(
       Object.entries(options.defaultHeaders ?? {}).filter(([k]) => !OWN_HEADERS.has(k.toLowerCase())),
     )
@@ -155,8 +162,8 @@ export class SocialMCP {
       : {
           Accept: 'application/json',
           ...this.#headers,
-          'User-Agent': `socialmcp-node/${VERSION}`,
-          'X-SocialMCP-Client': `node/${VERSION}`,
+          'User-Agent': `socialmcp-${this.#client.name}/${this.#client.version}`,
+          'X-SocialMCP-Client': `${this.#client.name}/${this.#client.version}`,
           Authorization: `Bearer ${this.#apiKey}`,
         }
     let body: BodyInit | undefined = req.raw ?? req.form
