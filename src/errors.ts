@@ -50,7 +50,7 @@ export class GoneError extends APIError {}
 export class PayloadTooLargeError extends APIError {}
 export class UnsupportedMediaTypeError extends APIError {}
 export class UnprocessableEntityError extends APIError {}
-/** The daily posting limit was reached. Not retried: it won't clear in seconds. */
+/** A posting limit: the daily limit, or another post on that account too close in time. Not retried: it won't clear in seconds. */
 export class RateLimitError extends APIError {}
 export class InternalServerError extends APIError {}
 

@@ -159,32 +159,51 @@ export class SocialMCP {
     if (req.raw) headers['Content-Type'] = 'application/octet-stream'
 
     for (let attempt = 0; ; attempt++) {
-      const timer = new AbortController()
-      const id = setTimeout(() => timer.abort(), timeout)
-      const signal = options.signal ? anySignal([options.signal, timer.signal]) : timer.signal
-      let res: Response
+      // One controller per attempt, aborted by the timeout or by the caller's signal. The timeout also
+      // covers reading the body, and the listener on the caller's signal is removed afterwards.
+      const ctrl = new AbortController()
+      let timedOut = false
+      const id = setTimeout(() => {
+        timedOut = true
+        ctrl.abort()
+      }, timeout)
+      const onAbort = () => ctrl.abort(options.signal?.reason)
+      if (options.signal?.aborted) onAbort()
+      else options.signal?.addEventListener('abort', onAbort, { once: true })
+      let res: Response | undefined
+      let text = ''
+      let failure: { err: unknown } | undefined
       try {
-        res = await this.#fetch(url, { method: req.method, headers, body, signal })
+        res = await this.#fetch(url, { method: req.method, headers, body, signal: ctrl.signal })
+        text = res.ok ? await res.text() : await res.text().catch(() => '')
       } catch (err) {
+        failure = { err }
+      } finally {
         clearTimeout(id)
+        options.signal?.removeEventListener('abort', onAbort)
+      }
+      if (failure || !res) {
+        const err = failure?.err
         if (options.signal?.aborted) throw err
-        const e = timer.signal.aborted
+        const e = timedOut
           ? new APITimeoutError(`Request timed out after ${timeout} ms.`, err)
           : new APIConnectionError(`Could not reach SocialMCP: ${(err as Error)?.message ?? err}`, err)
         if (attempt < maxRetries) {
-          await sleep(backoff(attempt))
+          await sleep(backoff(attempt), options.signal)
           continue
         }
         throw e
       }
-      clearTimeout(id)
       if (res.ok) {
-        const text = await res.text()
-        return (text ? JSON.parse(text) : undefined) as T
+        if (!text) return undefined as T
+        try {
+          return JSON.parse(text) as T
+        } catch {
+          throw new SocialMCPError(`SocialMCP answered ${res.status} with something that isn't JSON: ${text.slice(0, 200)}`)
+        }
       }
-      const text = await res.text().catch(() => '')
       if (attempt < maxRetries && RETRY_STATUSES.has(res.status)) {
-        await sleep(retryAfter(res.headers) ?? backoff(attempt))
+        await sleep(retryAfter(res.headers) ?? backoff(attempt), options.signal)
         continue
       }
       throw APIError.from(res.status, text, res.headers)
@@ -207,15 +226,20 @@ function retryAfter(h: Headers): number | undefined {
   return Number.isFinite(ms) ? Math.min(Math.max(ms, 0), 60_000) : undefined
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-
-function anySignal(signals: AbortSignal[]): AbortSignal {
-  const c = new AbortController()
-  for (const s of signals) {
-    if (s.aborted) return AbortSignal.abort(s.reason)
-    s.addEventListener('abort', () => c.abort(s.reason), { once: true })
-  }
-  return c.signal
+/** Wait, or stop early (rejecting with the abort reason) when the caller aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
+    const onAbort = () => {
+      clearTimeout(t)
+      reject(signal!.reason)
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 class Resource {
@@ -452,6 +476,7 @@ class MediaResource extends Resource {
   async upload(file: Uploadable, opts: UploadOptions = {}): Promise<Media> {
     const src = await openSource(file, opts)
     try {
+      if (!src.size) throw new SocialMCPError(`${src.name} is empty (0 bytes): there is nothing to upload.`)
       if (!src.type.startsWith('video/') && src.size <= IMAGE_LIMIT) {
         const form = new FormData()
         const part = await src.read(0, src.size)

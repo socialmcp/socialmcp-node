@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -157,6 +158,16 @@ describe('errors', () => {
     expect(api.seen).toHaveLength(1)
   })
 
+  it('turns a success answer that is not JSON into a SocialMCPError', async () => {
+    api.on('GET', '/api/v1/me', (_, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      res.end('<html>Sign in to the Wi-Fi</html>')
+    })
+    const err = await social.me().catch((e) => e)
+    expect(err).toBeInstanceOf(SocialMCPError)
+    expect(err.message).toContain('<html>Sign in to the Wi-Fi')
+  })
+
   it('maps statuses to classes, and copes with a body that is not JSON', async () => {
     api.on('GET', '/api/v1/me', { status: 401, body: { error: { code: 'invalid_api_key', message: 'Bad key' } } })
     api.on('GET', '/api/v1/posts/nope', (_, res) => {
@@ -206,6 +217,43 @@ describe('retries', () => {
     api.on('GET', '/api/v1/me', () => {}) // never answers
     const err = await social.me({ timeout: 100, maxRetries: 0 }).catch((e) => e)
     expect(err).toBeInstanceOf(APITimeoutError)
+  })
+
+  it('times out when the answer starts but its body never finishes', async () => {
+    api.on('GET', '/api/v1/me', (_, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' })
+      res.write('{"user":') // and nothing more
+    })
+    const err = await social.me({ timeout: 200, maxRetries: 0 }).catch((e) => e)
+    expect(err).toBeInstanceOf(APITimeoutError)
+  })
+
+  it('retries a connection dropped halfway through the body, then reports it as a connection error', async () => {
+    api.on('GET', '/api/v1/me', (_, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' })
+      res.write('{"user":', () => res.socket!.destroy())
+    })
+    const err = await social.me({ maxRetries: 1 }).catch((e) => e)
+    expect(err).toBeInstanceOf(APIConnectionError)
+    expect(api.seen).toHaveLength(2)
+  })
+
+  it('stops waiting to retry as soon as the caller aborts', async () => {
+    api.on('GET', '/api/v1/me', { status: 503, body: { error: { code: 'busy', message: 'Busy' } }, headers: { 'retry-after': '30' } })
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(), 100)
+    const started = Date.now()
+    const err = await social.me({ signal: controller.signal }).catch((e) => e)
+    expect(err.name).toBe('AbortError')
+    expect(Date.now() - started).toBeLessThan(2000)
+    expect(api.seen).toHaveLength(1)
+  })
+
+  it('leaves no listeners on a signal shared by many requests', async () => {
+    api.on('GET', '/api/v1/settings', { body: { timezone: 'UTC' } })
+    const controller = new AbortController()
+    for (let i = 0; i < 15; i++) await social.settings.get({ signal: controller.signal })
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
   })
 })
 
@@ -257,6 +305,28 @@ describe('media.upload', () => {
     const complete = api.seen.at(-1)!
     expect(complete.path).toBe('/u/upl_1/complete')
     expect(complete.headers.authorization).toBeUndefined()
+  })
+
+  it('refuses an empty file before sending anything', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'smcp-'))
+    const file = join(dir, 'empty.mp4')
+    await writeFile(file, Buffer.alloc(0))
+    const err = await social.media.upload(file).catch((e) => e)
+    expect(err).toBeInstanceOf(SocialMCPError)
+    expect(err.message).toContain('empty.mp4 is empty')
+    expect(api.seen).toHaveLength(0)
+  })
+
+  it('sends a file that is an exact multiple of the part size in whole parts', async () => {
+    api.on('POST', '/api/v1/uploads', (s, res) =>
+      send(res, 201, { id: 'upl_3', mediaId: 'med_3', size: s.json.size, partSize: 8, parts: 3, uploadUrl: `${api.origin}/u/upl_3`, expiresAt: 'z' }),
+    )
+    api.on('PUT', /^\/u\/upl_3\/parts\/\d$/, { body: {} })
+    api.on('POST', '/u/upl_3/complete', { body: { id: 'med_3', mime: 'video/mp4', size: 24, alt: null } })
+    const bytes = new Uint8Array(24).map((_, i) => i)
+    await social.media.upload(bytes, { filename: 'clip.mov' })
+    const parts = api.seen.filter((s) => s.method === 'PUT')
+    expect(parts.map((p) => [...p.body])).toEqual([[...bytes.subarray(0, 8)], [...bytes.subarray(8, 16)], [...bytes.subarray(16, 24)]])
   })
 
   it('sends an image over 5 MB through the upload link', async () => {

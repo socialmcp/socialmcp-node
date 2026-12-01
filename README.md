@@ -60,7 +60,7 @@ await social.posts.create({
 ```ts
 await social.posts.create({
   text: 'Our Black Friday sale starts now',
-  scheduledAt: new Date('2026-11-27T09:00:00Z'),
+  scheduledAt: new Date('2027-11-26T09:00:00Z'),
 })
 ```
 
@@ -119,7 +119,7 @@ for await (const post of social.posts.listAll({ status: ['failed', 'missed'] }))
 ### Edit, cancel, delete
 
 ```ts
-await social.posts.update(post.id, { text: 'Fixed a typo', scheduledAt: '2026-12-01T10:00:00Z' })
+await social.posts.update(post.id, { text: 'Fixed a typo', scheduledAt: '2027-01-15T10:00:00Z' })
 await social.posts.cancel(post.id)
 await social.posts.delete(post.id, { fromNetworks: true }) // also removes it from X, LinkedIn…
 ```
@@ -149,7 +149,7 @@ try {
   if (err instanceof RateLimitError) {
     // A posting limit: the daily limit, or another post on that account too close in time
   } else if (err instanceof APIError && err.code === 'too_long') {
-    console.log(err.message, err.details) // "Too long for X (312/280)." { network: 'x', … }
+    console.log(err.message, err.details) // "Part 1 is 312 characters on X; the limit is 280. …" { network: 'x', part: 1, length: 312, limit: 280 }
   } else {
     throw err
   }
@@ -186,6 +186,7 @@ const social = new SocialMCP({
 })
 
 // Per request
+const controller = new AbortController()
 await social.posts.list({}, { timeout: 5_000, maxRetries: 0, signal: controller.signal })
 ```
 
