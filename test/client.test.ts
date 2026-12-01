@@ -1,6 +1,7 @@
 import { getEventListeners } from 'node:events'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { inspect } from 'node:util'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -35,6 +36,29 @@ describe('client', () => {
     expect(h.authorization).toBe('Bearer smcp_test')
     expect(h['user-agent']).toBe(`socialmcp-node/${VERSION}`)
     expect(h['x-socialmcp-client']).toBe(`node/${VERSION}`)
+  })
+
+  it("keeps its own Authorization, User-Agent and X-SocialMCP-Client over default headers, in any case", async () => {
+    api.on('GET', '/api/v1/me', { body: { user: { id: 'u1' } } })
+    const c = new SocialMCP({
+      apiKey: 'smcp_test',
+      baseUrl: api.url,
+      defaultHeaders: { authorization: 'Bearer other', 'User-Agent': 'mine', 'x-socialmcp-client': 'mine', 'X-Trace': 't1' },
+    })
+    await c.me()
+    const h = api.seen[0].headers
+    expect(h.authorization).toBe('Bearer smcp_test')
+    expect(h['user-agent']).toBe(`socialmcp-node/${VERSION}`)
+    expect(h['x-socialmcp-client']).toBe(`node/${VERSION}`)
+    expect(h['x-trace']).toBe('t1')
+  })
+
+  it('never shows the API key when the client or its errors are printed', async () => {
+    api.on('GET', '/api/v1/me', { status: 401, body: { error: { code: 'invalid_api_key', message: 'Bad key' } } })
+    const c = new SocialMCP({ apiKey: 'smcp_secret_123', baseUrl: api.url, defaultHeaders: { 'X-Trace': 't1' } })
+    const err = await c.me().catch((e) => e)
+    const shown = [inspect(c, { depth: 5, showHidden: true }), String(c), inspect(err), String(err.stack), inspect(c.posts, { depth: 5 })]
+    for (const s of shown) expect(s).not.toContain('smcp_secret_123')
   })
 
   it('reads the key and base URL from the environment', async () => {
@@ -155,7 +179,54 @@ describe('resources', () => {
   })
 })
 
+describe('posts changed since', () => {
+  it('lists posts changed since a time (Date or string) and listAll passes updatedSince to every page', async () => {
+    api.on('GET', '/api/v1/posts', (s, res) => {
+      if (!s.query.get('cursor'))
+        return send(res, 200, { posts: [post({ id: 'old', status: 'failed', updatedAt: '2030-01-01T10:00:00.000Z' })], nextCursor: 'n2' })
+      return send(res, 200, { posts: [post({ id: 'new', status: 'published', updatedAt: '2030-01-01T11:00:00.000Z' })], nextCursor: '' })
+    })
+    const seen: string[] = []
+    for await (const p of social.posts.listAll({ updatedSince: new Date('2030-01-01T09:30:00Z'), status: ['published', 'failed'] }))
+      seen.push(`${p.id}@${p.updatedAt}`)
+    expect(seen).toEqual(['old@2030-01-01T10:00:00.000Z', 'new@2030-01-01T11:00:00.000Z'])
+    expect(api.seen.map((s) => s.query.get('updatedSince'))).toEqual(['2030-01-01T09:30:00.000Z', '2030-01-01T09:30:00.000Z'])
+    expect(api.seen[1].query.get('cursor')).toBe('n2')
+
+    await social.posts.list({ updatedSince: '2030-01-01T11:00:00.000Z' })
+    expect(api.seen[2].query.get('updatedSince')).toBe('2030-01-01T11:00:00.000Z')
+  })
+
+  it('stops paging on a null or empty nextCursor', async () => {
+    api.on('GET', '/api/v1/posts', { body: { posts: [post()], nextCursor: '' } })
+    const ids: string[] = []
+    for await (const p of social.posts.listAll()) ids.push(p.id)
+    expect(ids).toEqual(['pst_1'])
+    expect(api.seen).toHaveLength(1)
+  })
+})
+
 describe('errors', () => {
+  it('treats an answer missing a list it must have as an error, not an empty list', async () => {
+    api.on('GET', '/api/v1/posts', { body: { nextCursor: null } })
+    api.on('GET', '/api/v1/accounts', { body: { ok: true } })
+    api.on('GET', '/api/v1/networks', { body: { networks: null } })
+    for (const call of [() => social.posts.list(), () => social.accounts.list(), () => social.networks.list()]) {
+      const err = await call().catch((e) => e)
+      expect(err).toBeInstanceOf(SocialMCPError)
+      expect(err.message).toMatch(/has no (posts|accounts|networks) list/)
+    }
+  })
+
+  it('falls back to backoff when Retry-After is not a number or a date', async () => {
+    api.on('GET', '/api/v1/me', { status: 503, body: {}, headers: { 'retry-after': 'soon' } }, 1)
+    api.on('GET', '/api/v1/me', { body: { user: { id: 'u1' } } })
+    const started = Date.now()
+    expect((await social.me()).user.id).toBe('u1')
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(api.seen).toHaveLength(2)
+  })
+
   it('turns error bodies into typed errors with code, message and details', async () => {
     api.on('POST', '/api/v1/posts', {
       status: 422,
@@ -360,6 +431,41 @@ describe('media.upload', () => {
     api.on('POST', '/u/upl_5/complete', { body: { id: 'med_5', mime: 'video/mp4', size: 4, alt: null } })
     await social.media.upload(new Uint8Array(4), { filename: 'recording', contentType: 'video/mp4' })
     expect(api.seen.map((s) => `${s.method} ${s.path}`)).toEqual(['POST /api/v1/uploads', 'PUT /u/upl_5/parts/1', 'POST /u/upl_5/complete'])
+  })
+
+  it('sends a generic content type by the file extension: octet-stream .mp4 is a video, octet-stream .png an image', async () => {
+    api.on('POST', '/api/v1/uploads', (s, res) =>
+      send(res, 201, { id: 'upl_6', mediaId: 'med_6', size: s.json.size, partSize: 8, parts: 1, uploadUrl: `${api.origin}/u/upl_6`, expiresAt: 'z' }),
+    )
+    api.on('PUT', '/u/upl_6/parts/1', { body: {} })
+    api.on('POST', '/u/upl_6/complete', { body: { id: 'med_6', mime: 'video/mp4', size: 4, alt: null } })
+    api.on('POST', '/api/v1/media', { status: 201, body: { id: 'med_7', mime: 'image/png', size: 4, alt: null } })
+
+    await social.media.upload(new Blob([new Uint8Array(4)], { type: 'application/octet-stream' }), { filename: 'clip.mp4' })
+    await social.media.upload(new Uint8Array(4), { filename: 'clip.MP4', contentType: 'binary/octet-stream' })
+    await social.media.upload(new Uint8Array(4), { filename: 'dot.png', contentType: 'application/octet-stream' })
+    expect(api.seen.map((s) => `${s.method} ${s.path}`)).toEqual([
+      'POST /api/v1/uploads', 'PUT /u/upl_6/parts/1', 'POST /u/upl_6/complete',
+      'POST /api/v1/uploads', 'PUT /u/upl_6/parts/1', 'POST /u/upl_6/complete',
+      'POST /api/v1/media',
+    ])
+    expect(api.seen.at(-1)!.body.toString('latin1')).toContain('Content-Type: image/png')
+  })
+
+  it('refuses an upload link whose size or parts do not fit the file, before sending any part', async () => {
+    const links = [
+      { size: 99, partSize: 8, parts: 1 },
+      { size: 20, partSize: 8, parts: 2 },
+      { size: 20, partSize: 0, parts: 0 },
+    ]
+    for (const [i, l] of links.entries())
+      api.on('POST', '/api/v1/uploads', { status: 201, body: { id: `upl_b${i}`, mediaId: 'm', ...l, uploadUrl: `${api.origin}/u/b${i}`, expiresAt: 'z' } }, 1)
+    for (const _ of links) {
+      const err = await social.media.upload(new Uint8Array(20), { filename: 'clip.mp4' }).catch((e) => e)
+      expect(err).toBeInstanceOf(SocialMCPError)
+      expect(err.message).toContain("doesn't fit this file (20 bytes)")
+    }
+    expect(api.seen.every((s) => s.path === '/api/v1/uploads')).toBe(true)
   })
 
   it('sends an image over 5 MB through the upload link', async () => {

@@ -121,6 +121,8 @@ export interface Post {
   /** Set when this post was split off another one because its accounts' posting slots differ. */
   splitFrom: string | null
   publishedAt: string | null
+  /** The last time anything about the post changed: edited, moved, or a network's result (published, failed…). */
+  updatedAt: string
   createdVia: 'mcp' | 'api' | 'cli' | 'n8n' | 'make' | 'dashboard'
   createdByAgent: string | null
   needsApproval: boolean
@@ -167,6 +169,11 @@ export interface PostListParams {
   /** With from (a calendar range), earliest first; otherwise newest first. */
   from?: DateInput
   to?: DateInput
+  /**
+   * Only posts changed at or after this time (published, failed, edited…), least recently changed first. Pass
+   * the updatedAt of the last post you saw to catch everything that changed since.
+   */
+  updatedSince?: DateInput
   status?: PostStatus | PostStatus[]
   /** 1–500 */
   limit?: number

@@ -114,6 +114,14 @@ const { posts, nextCursor } = await social.posts.list({ status: 'scheduled', lim
 for await (const post of social.posts.listAll({ status: ['failed', 'missed'] })) {
   await social.posts.retry(post.id)
 }
+
+// Catch every post that published or failed since you last checked: the least recently changed come first,
+// so keep the updatedAt of the last one and pass it next time.
+let lastChecked = new Date(Date.now() - 3600e3)
+for await (const post of social.posts.listAll({ updatedSince: lastChecked, status: ['published', 'partial', 'failed'] })) {
+  console.log(post.status, post.id, post.targets.map((t) => t.url))
+  lastChecked = new Date(post.updatedAt)
+}
 ```
 
 ### Edit, cancel, delete

@@ -38,8 +38,19 @@ describe.skipIf(!key)('live API', () => {
     expect(repeat.id).toBe(again.id)
 
     try {
+      // Just before the change; a second back covers a server clock a little behind ours.
+      const beforeEdit = new Date(Date.now() - 1000)
       const edited = await social.posts.update(created.id, { text: 'SDK live test, edited' })
       expect(edited.parts[0].text).toBe('SDK live test, edited')
+      expect(new Date(edited.updatedAt).getTime()).toBeGreaterThanOrEqual(beforeEdit.getTime())
+
+      // updatedSince finds the edited post, the least recently changed first.
+      const changed: { id: string; updatedAt: string }[] = []
+      for await (const p of social.posts.listAll({ updatedSince: beforeEdit, limit: 2 })) changed.push(p)
+      expect(changed.map((p) => p.id)).toContain(created.id)
+      expect(changed.every((p) => p.updatedAt >= beforeEdit.toISOString())).toBe(true)
+      const times = changed.map((p) => p.updatedAt)
+      expect(times).toEqual([...times].sort())
 
       const found: string[] = []
       for await (const p of social.posts.listAll({ from: new Date(when.getTime() - 864e5), to: new Date(when.getTime() + 864e5) })) found.push(p.id)

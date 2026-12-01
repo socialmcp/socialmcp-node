@@ -127,7 +127,10 @@ export class SocialMCP {
     const f = options.fetch ?? globalThis.fetch
     if (!f) throw new SocialMCPError('No fetch available. Use Node 18 or newer, or pass { fetch }.')
     this.#fetch = f.bind(globalThis)
-    this.#headers = { ...options.defaultHeaders }
+    // The SDK's own Authorization, User-Agent and X-SocialMCP-Client always win, whatever their case.
+    this.#headers = Object.fromEntries(
+      Object.entries(options.defaultHeaders ?? {}).filter(([k]) => !OWN_HEADERS.has(k.toLowerCase())),
+    )
   }
 
   /** Who you are, your settings, connected accounts, and your plan with what you've used. */
@@ -151,9 +154,9 @@ export class SocialMCP {
       ? { Accept: 'application/json' }
       : {
           Accept: 'application/json',
+          ...this.#headers,
           'User-Agent': `socialmcp-node/${VERSION}`,
           'X-SocialMCP-Client': `node/${VERSION}`,
-          ...this.#headers,
           Authorization: `Bearer ${this.#apiKey}`,
         }
     let body: BodyInit | undefined = req.raw ?? req.form
@@ -217,6 +220,14 @@ export class SocialMCP {
 }
 
 const RETRY_STATUSES = new Set([408, 500, 502, 503, 504])
+const OWN_HEADERS = new Set(['authorization', 'user-agent', 'x-socialmcp-client'])
+
+/** The list a response must have. A missing one (a proxy page, an old server) is an error, not an empty list. */
+function listOf<T>(body: unknown, key: string): T[] {
+  const v = (body as Record<string, unknown> | undefined)?.[key]
+  if (!Array.isArray(v)) throw new SocialMCPError(`SocialMCP's answer has no ${key} list.`)
+  return v as T[]
+}
 
 function backoff(attempt: number): number {
   const base = Math.min(500 * 2 ** attempt, 8000)
@@ -254,8 +265,7 @@ class Resource {
 class Networks extends Resource {
   /** Networks you can post to, with their character and image limits. */
   async list(options?: RequestOptions): Promise<NetworkInfo[]> {
-    const r = await this.client.request<{ networks: NetworkInfo[] }>({ method: 'GET', path: '/networks' }, options)
-    return r.networks
+    return listOf(await this.client.request({ method: 'GET', path: '/networks' }, options), 'networks')
   }
 }
 
@@ -274,8 +284,7 @@ class SettingsResource extends Resource {
 class Accounts extends Resource {
   /** Your connected social accounts. */
   async list(options?: RequestOptions): Promise<Account[]> {
-    const r = await this.client.request<{ accounts: Account[] }>({ method: 'GET', path: '/accounts' }, options)
-    return r.accounts
+    return listOf(await this.client.request({ method: 'GET', path: '/accounts' }, options), 'accounts')
   }
 
   /** Change an account's settings. */
@@ -297,20 +306,20 @@ class PostingTimes extends Resource {
 
   /** Upcoming posting slots with no post yet, each with the accounts it is open on. Up to about two months at a time. */
   async open(params: { from: DateInput; to: DateInput }, options?: RequestOptions): Promise<OpenPostingTime[]> {
-    const r = await this.client.request<{ open: OpenPostingTime[] }>(
+    const r = await this.client.request(
       { method: 'GET', path: '/posting-times/open', query: { from: iso(params.from), to: iso(params.to) } },
       options,
     )
-    return r.open
+    return listOf(r, 'open')
   }
 
   /** The next open slot of each account, as posts.create({ postingTime: 'next' }) would use them. Nothing is saved. */
   async next(params: { accounts: string[]; units?: number }, options?: RequestOptions): Promise<OpenPostingTime[]> {
-    const r = await this.client.request<{ next: OpenPostingTime[] }>(
+    const r = await this.client.request(
       { method: 'GET', path: '/posting-times/next', query: { accounts: params.accounts.join(','), units: params.units } },
       options,
     )
-    return r.next
+    return listOf(r, 'next')
   }
 }
 
@@ -336,15 +345,19 @@ class Posts extends Resource {
     return this.client.request({ method: 'POST', path: '/posts', body }, options)
   }
 
-  /** One page of posts. Newest first; with `from` (a calendar range), earliest first. */
-  list(params: PostListParams = {}, options?: RequestOptions): Promise<PostPage> {
-    return this.client.request(
+  /**
+   * One page of posts. Newest first; with `from` (a calendar range), earliest first; with `updatedSince`, the
+   * least recently changed first.
+   */
+  async list(params: PostListParams = {}, options?: RequestOptions): Promise<PostPage> {
+    const page = await this.client.request<PostPage>(
       {
         method: 'GET',
         path: '/posts',
         query: {
           from: iso(params.from),
           to: iso(params.to),
+          updatedSince: iso(params.updatedSince),
           status: Array.isArray(params.status) ? params.status.join(',') : params.status,
           limit: params.limit,
           cursor: params.cursor,
@@ -352,6 +365,8 @@ class Posts extends Resource {
       },
       options,
     )
+    listOf(page, 'posts')
+    return page
   }
 
   /**
@@ -430,8 +445,14 @@ interface Source {
   close(): Promise<void>
 }
 
+/** A content type that says nothing about the file: fall back to its extension. */
+const GENERIC_TYPES = new Set(['', 'application/octet-stream', 'binary/octet-stream'])
+const specific = (type: string | undefined): string | undefined =>
+  type && !GENERIC_TYPES.has(type.split(';')[0].trim().toLowerCase()) ? type : undefined
+
 async function openSource(file: Uploadable, opts: UploadOptions): Promise<Source> {
-  const typeOf = (name: string) => opts.contentType ?? TYPES[name.split('.').pop()?.toLowerCase() ?? ''] ?? ''
+  const typeOf = (name: string, own?: string) =>
+    specific(opts.contentType) ?? specific(own) ?? TYPES[name.split('.').pop()?.toLowerCase() ?? ''] ?? ''
   if (typeof file === 'string') {
     const fs = await import('node:fs/promises')
     const handle = await fs.open(file, 'r')
@@ -462,11 +483,23 @@ async function openSource(file: Uploadable, opts: UploadOptions): Promise<Source
   }
   if (typeof Blob !== 'undefined' && file instanceof Blob) {
     const name = opts.filename ?? (file as File).name ?? 'file'
-    return { size: file.size, name, type: opts.contentType ?? (file.type || typeOf(name)), read: async (s, e) => file.slice(s, e), close: async () => {} }
+    return { size: file.size, name, type: typeOf(name, file.type), read: async (s, e) => file.slice(s, e), close: async () => {} }
   }
   const bytes = file instanceof ArrayBuffer ? new Uint8Array(file) : (file as Uint8Array)
   const name = opts.filename ?? 'file'
   return { size: bytes.byteLength, name, type: typeOf(name), read: async (s, e) => bytes.subarray(s, e), close: async () => {} }
+}
+
+/** The upload link must be for this file: its parts have to cover it exactly, or the video would be cut or padded. */
+function checkUpload(up: Upload, size: number): void {
+  const ok =
+    up.size === size &&
+    Number.isInteger(up.partSize) && up.partSize > 0 &&
+    Number.isInteger(up.parts) && up.parts === Math.ceil(size / up.partSize)
+  if (!ok)
+    throw new SocialMCPError(
+      `The upload link doesn't fit this file (${size} bytes): it is for ${up.size} bytes in ${up.parts} parts of ${up.partSize}. Nothing was sent.`,
+    )
 }
 
 class MediaResource extends Resource {
@@ -496,6 +529,7 @@ class MediaResource extends Resource {
         return await this.client.request<Media>({ method: 'POST', path: '/media', form }, opts)
       }
       const up = await this.client.uploads.create({ size: src.size, alt: opts.alt }, opts)
+      checkUpload(up, src.size)
       // Sending a part takes as long as the connection needs: unless you set a timeout for this upload,
       // each part (and complete, which puts the video together) gets 10 minutes, or the client's timeout if longer.
       const partOpts = { ...opts, timeout: opts.timeout ?? Math.max(this.client.timeout, PART_TIMEOUT) }

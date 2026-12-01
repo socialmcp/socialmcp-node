@@ -65,6 +65,7 @@ export const post = (over: Record<string, unknown> = {}) => ({
   slotAt: null,
   splitFrom: null,
   publishedAt: null,
+  updatedAt: '2029-12-01T09:00:00.000Z',
   createdVia: 'api',
   createdByAgent: null,
   needsApproval: false,
