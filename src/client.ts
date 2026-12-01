@@ -75,6 +75,13 @@ interface Req {
 const env = (name: string): string | undefined =>
   (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name] || undefined
 
+/** A random UUID. Node 18 has no global crypto, so it falls back to node:crypto there. */
+async function uuid(): Promise<string> {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+  if (c?.randomUUID) return c.randomUUID()
+  return (await import('node:crypto')).randomUUID()
+}
+
 const iso = (d: DateInput | undefined): string | undefined => (d instanceof Date ? d.toISOString() : d)
 
 /**
@@ -290,12 +297,12 @@ class Posts extends Resource {
    * Post now, schedule, or put the post in your next posting slot. Length and limits are checked for every
    * network before it's accepted. Safe to retry: an idempotency key is generated when you don't pass one.
    */
-  create(params: PostCreateParams, options?: RequestOptions): Promise<CreatedPost> {
+  async create(params: PostCreateParams, options?: RequestOptions): Promise<CreatedPost> {
     const body = {
       ...params,
       scheduledAt: iso(params.scheduledAt),
       postingTime: iso(params.postingTime),
-      idempotencyKey: params.idempotencyKey ?? crypto.randomUUID(),
+      idempotencyKey: params.idempotencyKey ?? (await uuid()),
     }
     return this.client.request({ method: 'POST', path: '/posts', body }, options)
   }
