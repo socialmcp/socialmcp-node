@@ -127,6 +127,15 @@ describe('resources', () => {
     expect(body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/)
   })
 
+  it('sends empty accounts and networks lists as [] instead of dropping them (dropped, they mean "default" or "every account")', async () => {
+    api.on('POST', '/api/v1/posts', { status: 201, body: post() })
+    api.on('PUT', '/api/v1/posting-times', { body: { accounts: [], moved: 0, kept: 0 } })
+    await social.posts.create({ text: 'Hi', networks: [], accounts: [] })
+    await social.postingTimes.set({ times: [], accounts: [] })
+    expect(api.seen[0].json).toMatchObject({ networks: [], accounts: [] })
+    expect(api.seen[1].json).toEqual({ times: [], accounts: [] })
+  })
+
   it('keeps a given idempotency key and passes postingTime next', async () => {
     api.on('POST', '/api/v1/posts', { status: 201, body: post() })
     await social.posts.create({ text: 'Hi', postingTime: 'next', idempotencyKey: 'mine' })
