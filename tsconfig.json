@@ -10,7 +10,8 @@
     "declaration": true,
     "esModuleInterop": true,
     "isolatedModules": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": { "socialmcp": ["./src/index.ts"] }
   },
   "include": ["src", "test", "examples"]
 }
