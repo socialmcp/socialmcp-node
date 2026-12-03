@@ -1,6 +1,6 @@
 # SocialMCP Node.js SDK
 
-[![npm](https://img.shields.io/npm/v/socialmcp.svg)](https://www.npmjs.com/package/socialmcp)
+[![npm](https://img.shields.io/npm/v/@socialmcp/sdk.svg)](https://www.npmjs.com/package/@socialmcp/sdk)
 [![CI](https://github.com/socialmcp/socialmcp-node/actions/workflows/ci.yml/badge.svg)](https://github.com/socialmcp/socialmcp-node/actions/workflows/ci.yml)
 
 Post and schedule to X (Twitter), LinkedIn and more from your code. Write the post once; [SocialMCP](https://getsocialmcp.com) checks it fits every network, threads it where it can, and puts it on your calendar, where you can see and edit it before it goes out.
@@ -13,7 +13,7 @@ Post and schedule to X (Twitter), LinkedIn and more from your code. Write the po
 ## Install
 
 ```bash
-npm install socialmcp
+npm install @socialmcp/sdk
 ```
 
 ## Get an API key
@@ -27,7 +27,7 @@ export SOCIALMCP_API_KEY=smcp_...
 ## Post now
 
 ```ts
-import SocialMCP from 'socialmcp'
+import SocialMCP from '@socialmcp/sdk'
 
 const social = new SocialMCP() // reads SOCIALMCP_API_KEY
 
@@ -149,7 +149,7 @@ const { url } = await social.accounts.connect('linkedin')
 Every error is a `SocialMCPError`. When the API says no, you get an `APIError` with a stable `code` to branch on:
 
 ```ts
-import SocialMCP, { APIError, RateLimitError } from 'socialmcp'
+import SocialMCP, { APIError, RateLimitError } from '@socialmcp/sdk'
 
 try {
   await social.posts.create({ text: longText, networks: ['x'] })

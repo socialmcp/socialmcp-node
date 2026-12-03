@@ -1,5 +1,5 @@
 // Put a thread in your next open posting slot.
-import SocialMCP from 'socialmcp'
+import SocialMCP from '@socialmcp/sdk'
 
 const social = new SocialMCP()
 const post = await social.posts.create({

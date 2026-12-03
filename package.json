@@ -1,5 +1,5 @@
 {
-  "name": "socialmcp",
+  "name": "@socialmcp/sdk",
   "version": "0.1.0",
   "description": "Official SocialMCP SDK for Node.js and TypeScript: post and schedule to X, LinkedIn and more from your code.",
   "keywords": ["socialmcp", "social media", "x", "twitter", "linkedin", "bluesky", "schedule posts", "social media api", "sdk"],

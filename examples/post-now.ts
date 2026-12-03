@@ -1,5 +1,5 @@
 // npx tsx examples/post-now.ts "Shipped dark mode today"
-import SocialMCP from 'socialmcp'
+import SocialMCP from '@socialmcp/sdk'
 
 const social = new SocialMCP()
 const post = await social.posts.create({ text: process.argv[2] ?? 'Hello from the SocialMCP SDK 👋' })
