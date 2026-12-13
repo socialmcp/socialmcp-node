@@ -11,7 +11,7 @@
     "esModuleInterop": true,
     "isolatedModules": true,
     "types": ["node"],
-    "paths": { "socialmcp": ["./src/index.ts"] }
+    "paths": { "@socialmcp/sdk": ["./src/index.ts"] }
   },
   "include": ["src", "test", "examples"]
 }
