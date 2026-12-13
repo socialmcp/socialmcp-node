@@ -16,6 +16,10 @@ export interface NetworkInfo {
   threads: boolean
   /** Images per post (per part in a thread). */
   maxImages: number
+  /** Takes a PDF document in a post (LinkedIn shows it as a carousel). */
+  documents: boolean
+  /** Has Articles: long-form posts with a title, written in Markdown (X, for accounts with an X subscription). */
+  articles: boolean
 }
 
 export interface Settings {
@@ -50,7 +54,13 @@ export interface Account {
   status: 'active' | 'expiring' | 'expired' | 'revoked' | 'error' | 'disconnected'
   tokenExpiresAt: string | null
   connectedAt: string
-  x: { subscription: string | null; longPosts: 'auto' | 'on' | 'off'; allowsLongPosts: boolean | null } | null
+  x: {
+    subscription: string | null
+    longPosts: 'auto' | 'on' | 'off'
+    allowsLongPosts: boolean | null
+    /** Whether the account can publish X Articles (it has an X subscription). */
+    allowsArticles: boolean
+  } | null
   /** When you usually post here. null: not set up yet; empty: none. */
   postingTimes: PostingTime[] | null
 }
@@ -71,10 +81,30 @@ export interface OpenPostingTime {
   accountIds: string[]
 }
 
+/**
+ * Makes a part an X Article: a long-form post with a title, for X accounts with an X subscription. The part's
+ * text is the body in Markdown: # and ## headings, **bold**, *italic*, ~~strikethrough~~, links, lists,
+ * > quotes, --- dividers, code blocks, tables, $$ LaTeX $$, an uploaded image as ![description](mediaId "caption")
+ * on its own line, and a link to a post on X on its own line to embed it. An Article is a single part. Other
+ * networks have no Articles: leave them out, or give them their own version in overrides.
+ */
+export interface Article {
+  /** Up to 300 characters. */
+  title: string
+  /** The cover image: an id from media.create / media.upload. */
+  cover?: string
+}
+
 export interface Part {
+  /** For an Article, its body in Markdown. */
   text: string
-  /** Ids from media.create / media.upload: images, or one video. */
+  /**
+   * Ids from media.create / media.upload: images, or one video. For an Article this is worked out for you: its
+   * cover and the images in its text.
+   */
   mediaIds?: string[]
+  /** Publish this part as an X Article with this title. */
+  article?: Article
 }
 
 export interface TikTokOptions {
@@ -113,7 +143,7 @@ export interface Target {
 export interface Post {
   id: string
   status: PostStatus
-  kind: 'post' | 'thread'
+  kind: 'post' | 'thread' | 'article'
   parts: Part[]
   scheduledAt: string
   /** The posting slot this post was put in. null when the post has a time of its own. */
@@ -138,6 +168,8 @@ export interface CreatedPost extends Post {
 export interface PostCreateParams {
   /** Shorthand for a single-part post. */
   text?: string
+  /** With text: publish it as an X Article with this title (the text is its body in Markdown). */
+  article?: Article
   /** One item per post in a thread, on networks that take threads. */
   parts?: Part[]
   /** Defaults to your default networks (Settings). */
@@ -156,6 +188,7 @@ export interface PostCreateParams {
 }
 
 export interface PostUpdateParams {
+  /** New text. An Article keeps its title and cover; to change those, send parts with article. */
   text?: string
   parts?: Part[]
   scheduledAt?: DateInput

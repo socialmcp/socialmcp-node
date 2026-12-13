@@ -158,6 +158,21 @@ describe('resources', () => {
     expect(body.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/)
   })
 
+  it('publishes an X Article: the title and cover go beside the Markdown text, and on the part when editing', async () => {
+    const article = { text: '# Why\n\nIt was **slow**.', article: { title: 'How we cut our build time in half', cover: 'med_cover' } }
+    api.on('POST', '/api/v1/posts', { status: 201, body: post({ kind: 'article', parts: [{ ...article, mediaIds: ['med_cover'] }] }) })
+    api.on('PATCH', '/api/v1/posts/pst_1', { body: post({ kind: 'article', parts: [{ text: 'Shorter.', article: { title: 'A new title' } }] }) })
+
+    const created = await social.posts.create({ ...article, networks: ['x'], idempotencyKey: 'k' })
+    expect(api.seen[0].json).toEqual({ ...article, networks: ['x'], idempotencyKey: 'k' })
+    expect(created.kind).toBe('article')
+    expect(created.parts[0].article).toEqual({ title: 'How we cut our build time in half', cover: 'med_cover' })
+
+    const edited = await social.posts.update('pst_1', { parts: [{ text: 'Shorter.', article: { title: 'A new title' } }] })
+    expect(api.seen[1].json).toEqual({ parts: [{ text: 'Shorter.', article: { title: 'A new title' } }] })
+    expect(edited.parts[0].article?.title).toBe('A new title')
+  })
+
   it('sends empty accounts and networks lists as [] instead of dropping them (dropped, they mean "default" or "every account")', async () => {
     api.on('POST', '/api/v1/posts', { status: 201, body: post() })
     api.on('PUT', '/api/v1/posting-times', { body: { accounts: [], moved: 0, kept: 0 } })

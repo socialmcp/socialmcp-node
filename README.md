@@ -93,6 +93,22 @@ const fromLink = await social.media.create({ url: 'https://example.com/launch.mp
 
 `media.upload` takes a file path, a `Buffer`/`Uint8Array`, or a `Blob`/`File`. Videos go up in parts of up to 16 MB; each part gets 10 minutes (or your client's `timeout`, if longer), so a slow connection still gets there. Pass `timeout` to `media.upload` to set your own. A file with no video extension goes up as a video when you pass `contentType: 'video/mp4'`.
 
+### An X Article
+
+A long-form post with a title, written in Markdown: headings, bold, lists, quotes, code blocks, tables and images. Articles go to X only, on accounts with X Premium.
+
+```ts
+const cover = await social.media.upload('./cover.png')
+
+await social.posts.create({
+  article: { title: 'How we cut our build time in half', cover: cover.id }, // cover is optional
+  text: '## The problem\n\nOur CI took **22 minutes**.\n\n- Cache the dependencies\n- Split the test suite',
+  networks: ['x'],
+})
+```
+
+To put an uploaded image in the body, give it a line of its own: `![What it shows](${image.id} "Caption")`. `accounts.list()` says which X accounts can publish Articles (`account.x.allowsArticles`).
+
 ### A different version for each network
 
 ```ts
